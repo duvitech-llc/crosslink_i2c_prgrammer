@@ -2,8 +2,9 @@
 #include <i2c/smbus.h>
 #include <sys/timex.h>
 
-#include <pigpio.h>
 #include <stdio.h>
+#include <unistd.h>
+#include <gpiod.h>
 #include <string.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -21,10 +22,14 @@ Install packages required
 
 */
 
-#define I2C_DEV_PATH "/dev/i2c-1"  // Use the correct I2C bus number
+#define I2C_DEV_PATH "/dev/i2c-7"  // Use the correct I2C bus number
 #define I2C_SLAVE_ADDR 0x40        // Replace with your I2C device's slave address
-#define BITSTREAM_FILE "test.bit"  // The bitstream file
-#define GPIO_PIN 4  // GPIO4
+// #define BITSTREAM_FILE "HistoFPGAFw_impl1_agg.bit"
+#define BITSTREAM_FILE "xlinktest_impl1.bit"  // The bitstream file
+
+#define CHIP_NAME "gpiochip0" 
+#define PIN7_OFFSET 91 // Note: Modify offset if your specific JetPack distribution varies.
+
 
 int i2c_fd;
 
@@ -246,6 +251,9 @@ void delay_ms(int milliseconds) {
 
 int main() {
     printf("Starting FPGA Configuration\r\n");
+    struct gpiod_chip *chip;
+    struct gpiod_line *line;
+    int ret;
 
     unsigned char write_buf[4];
     unsigned char read_buf[4];
@@ -253,16 +261,35 @@ int main() {
     unsigned char activation_key[5] = {0xFF, 0xA4, 0xC6, 0xF4, 0x8A};
     unsigned char *bitstream = read_bitstream(BITSTREAM_FILE, &bitstream_size);
 
-    // Initialize the pigpio library
-    if (gpioInitialise() < 0) {
-        printf("pigpio initialization failed\n");
+
+    // Open the GPIO chip
+    chip = gpiod_chip_open_by_name(CHIP_NAME);
+    if (!chip) {
+        perror("Failed to open GPIO chip");
         return 1;
     }
 
-    // Set GPIO_PIN as output
-    gpioSetMode(GPIO_PIN, PI_OUTPUT);
+    // Get the line corresponding to Pin 7
+    line = gpiod_chip_get_line(chip, PIN7_OFFSET);
+    if (!line) {
+        perror("Failed to get GPIO line");
+        gpiod_chip_close(chip);
+        return 1;
+    }
+    
+    // Request the line as an output
+    ret = gpiod_line_request_output(line, "toggle_pin7", 0);
+    if (ret < 0) {
+        perror("Failed to request line as output");
+        gpiod_chip_close(chip);
+        return 1;
+    }
         
-    gpioWrite(GPIO_PIN, 0);  // Set GPIO_PIN to LOW
+    ret = gpiod_line_set_value(line, 0);
+    if (ret < 0) {
+        perror("Failed to set line value");
+        return 1;
+    }
     delay_ms(1000);
     
     if (!bitstream) {
@@ -282,7 +309,14 @@ int main() {
         printf("failed to send activation key\r\n");
         return 1;  // Exit if writing activation key fails
     }
-    gpioWrite(GPIO_PIN, 1);  // Set GPIO_PIN to LOW
+
+    ret = gpiod_line_set_value(line, 1);
+    if (ret < 0) {
+        perror("Failed to set line value");
+        gpiod_line_release(line);
+        gpiod_chip_close(chip);
+        return 1;
+    }
     delay_ms(10);
 
     // Step 2: Check IDCODE (Optional)
@@ -291,6 +325,8 @@ int main() {
     if (i2c_write_and_read(write_buf, 4, read_buf, 4) < 0) {
         printf("failed to send IDCODE Command\r\n");
         free(bitstream);
+        gpiod_line_release(line);
+        gpiod_chip_close(chip);
         return 1;  // Exit if write/read fails
     }
 
@@ -306,6 +342,8 @@ int main() {
     if (i2c_write_byte(4, write_buf) < 0) {
         printf("failed to send SRAM Command\r\n");
         free(bitstream);
+        gpiod_line_release(line);
+        gpiod_chip_close(chip);
         return 1;  // Exit if writing fails
     }
     delay_ms(1);
@@ -399,6 +437,10 @@ int main() {
         free(bitstream);
         return 1;  // Exit if writing fails
     }
+
+    // Release resources gracefully upon termination
+    gpiod_line_release(line);
+    gpiod_chip_close(chip);
 
     close(i2c_fd);  // Close the I2C device file
     free(bitstream);  // Free the bitstream memory

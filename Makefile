@@ -1,6 +1,6 @@
 CC = gcc
 CFLAGS = -Wall
-LIBS = -lpigpio -li2c
+LIBS = -lgpiod -li2c
 
 all: xlink-i2c
 
