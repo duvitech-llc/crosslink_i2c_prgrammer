@@ -28,7 +28,7 @@ Install packages required
 #define BITSTREAM_FILE "xlinktest_impl1.bit"  // The bitstream file
 
 #define CHIP_NAME "gpiochip0" 
-#define PIN7_OFFSET 91 // Note: Modify offset if your specific JetPack distribution varies.
+#define PIN7_OFFSET 144 // Note: Modify offset if your specific JetPack distribution varies.
 
 
 int i2c_fd;
@@ -93,11 +93,11 @@ int i2c_write_byte(int length, unsigned char *data_bytes){
 } 
 
 int i2c_write_long(unsigned char *write_command, int writecomm_len, unsigned char *write_data, int writedata_len) {
-  struct i2c_rdwr_ioctl_data ioctl_data;  
+    struct i2c_rdwr_ioctl_data ioctl_data;
 
-    if (writedata_len<=8192 ){
+    if (writedata_len <= 8192) {
         struct i2c_msg msgs[2];
-        
+
         unsigned char *buffers[2] = {write_command, write_data};
         int lengths[2] = {writecomm_len, writedata_len};
         // Prepare the I2C messages using a loop
@@ -110,50 +110,65 @@ int i2c_write_long(unsigned char *write_command, int writecomm_len, unsigned cha
 
         ioctl_data.msgs = msgs;
         ioctl_data.nmsgs = 2;
-        
-    }
-    else {
+
+        // Perform the combined write operation while msgs is still in scope
+        if (ioctl(i2c_fd, I2C_RDWR, &ioctl_data) < 0) {
+            perror("Failed to perform combined I2C transaction");
+            return -1;
+        }
+    } else {
         int chunk_size = 8192;  // Define the chunk size in bytes
-        int num_bytes_command = writecomm_len;  // Length in bytes for command data
-        int num_bytes_data = writedata_len;  // Length in bytes for data
-        int total_len_bytes = num_bytes_command + num_bytes_data;  // Total length in bytes
+        int total_len_bytes = writecomm_len + writedata_len;
         int num_chunks = (total_len_bytes + chunk_size - 1) / chunk_size;  // Calculate number of chunks
 
-        struct i2c_msg msgs[num_chunks];  // Array to hold I2C messages
+        // Use heap allocation so buffers remain valid for the ioctl call
+        struct i2c_msg *msgs = malloc(num_chunks * sizeof(struct i2c_msg));
+        if (!msgs) {
+            perror("Failed to allocate I2C messages");
+            return -1;
+        }
 
-        // Combine write_command and write_data into a single buffer  
-        unsigned char combined_buffer[total_len_bytes];
-        memcpy(combined_buffer, write_command, num_bytes_command);  // Copy command data
-        memcpy(combined_buffer + num_bytes_command, write_data, num_bytes_data);  // Copy data
+        // Combine write_command and write_data into a single buffer
+        unsigned char *combined_buffer = malloc(total_len_bytes);
+        if (!combined_buffer) {
+            perror("Failed to allocate combined buffer");
+            free(msgs);
+            return -1;
+        }
+        memcpy(combined_buffer, write_command, writecomm_len);  // Copy command data
+        memcpy(combined_buffer + writecomm_len, write_data, writedata_len);  // Copy data
 
         // Prepare the I2C messages using a loop
         for (int i = 0; i < num_chunks; i++) {
             msgs[i].addr = I2C_SLAVE_ADDR;
-            msgs[i].flags = 0;  // Write
+            // All chunks after the first must use I2C_M_NOSTART so the kernel
+            // does not generate a repeated START + address between them.
+            // The entire payload must arrive as one continuous I2C write transaction.
+            msgs[i].flags = (i == 0) ? 0 : I2C_M_NOSTART;
 
             // Calculate the size of the current chunk
             int current_chunk_size = (i == num_chunks - 1) ? (total_len_bytes % chunk_size) : chunk_size;
-            //printf("Chunk Size: %d\r\n", current_chunk_size);
             if (current_chunk_size == 0) current_chunk_size = chunk_size;  // Handle case where the last chunk is exactly chunk_size bytes
 
             msgs[i].len = current_chunk_size;
             msgs[i].buf = &combined_buffer[i * chunk_size];  // Point to the start of the current chunk in the buffer
-            
-            // Print the contents of msgs[i].buf
-
         }
 
         // Prepare the ioctl data structure
         ioctl_data.msgs = msgs;
         ioctl_data.nmsgs = num_chunks;
-        printf("Num of Chunks: %d \r\n",num_chunks);
-        
-    }
+        printf("Num of Chunks: %d \r\n", num_chunks);
 
-    // Perform the combined write operation
-    if (ioctl(i2c_fd, I2C_RDWR, &ioctl_data) < 0) {
-        perror("Failed to perform combined I2C transaction");
-        return -1;
+        // Perform the combined write operation
+        if (ioctl(i2c_fd, I2C_RDWR, &ioctl_data) < 0) {
+            perror("Failed to perform combined I2C transaction");
+            free(combined_buffer);
+            free(msgs);
+            return -1;
+        }
+
+        free(combined_buffer);
+        free(msgs);
     }
 
     return 0;
